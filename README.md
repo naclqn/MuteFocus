@@ -47,5 +47,8 @@ Rustの開発環境が必要です。
    ```
 2. `target/release/mutefocus.exe` に極限までサイズ最適化されたバイナリが生成されます。
 
+## 改善ロードマップ
+既知の欠陥と今後の整理方針は [IMPROVEMENTS.md](./IMPROVEMENTS.md) を参照。優先度と推奨バッチ（A→E）で並べてある。
+
 ## ライセンス
 MIT License
