@@ -247,7 +247,7 @@ unsafe fn send_vk(vk: u16, down: bool) {
             },
         },
     };
-    let _ = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
 }
 
 struct AltPress;

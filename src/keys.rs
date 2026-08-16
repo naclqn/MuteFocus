@@ -33,13 +33,13 @@ impl UnfocusHotkey {
     pub fn as_config_str(self) -> String {
         let mut parts = Vec::new();
         if self.ctrl {
-            parts.push("ctrl");
+            parts.push("ctrl".to_string());
         }
         if self.alt {
-            parts.push("alt");
+            parts.push("alt".to_string());
         }
         if self.shift {
-            parts.push("shift");
+            parts.push("shift".to_string());
         }
         if let Some(key) = vk_to_key_str(self.vk) {
             parts.push(key);
@@ -52,13 +52,13 @@ impl UnfocusHotkey {
     pub fn display(self) -> String {
         let mut parts = Vec::new();
         if self.ctrl {
-            parts.push("Ctrl");
+            parts.push("Ctrl".to_string());
         }
         if self.alt {
-            parts.push("Alt");
+            parts.push("Alt".to_string());
         }
         if self.shift {
-            parts.push("Shift");
+            parts.push("Shift".to_string());
         }
         parts.push(key_display(&vk_to_key_str(self.vk).unwrap_or_else(|| "f".to_string())));
         parts.join("+")

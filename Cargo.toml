@@ -33,7 +33,7 @@ features = [
     "Win32_Graphics_Gdi",
 ]
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 embed-resource = "2.4"
 
 [profile.release]
