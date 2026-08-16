@@ -1,39 +1,86 @@
-use windows::Win32::UI::WindowsAndMessaging::{
-    HHOOK, SetWindowsHookExW, UnhookWindowsHookEx, CallNextHookEx, GetMessageW,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_SYSKEYDOWN, KBDLLHOOKSTRUCT,
-    MSLLHOOKSTRUCT, WM_MBUTTONDOWN, WM_XBUTTONDOWN, MSG, GetForegroundWindow,
-    GetWindowThreadProcessId, FindWindowW, SetForegroundWindow,
-    EnumWindows, IsWindowVisible, GetWindowLongW, GWL_STYLE, WS_CHILD, ShowWindow, SW_SHOW,
-    WM_LBUTTONDOWN
+use mutefocus::config::{Config, MouseButton, TriggerType};
+use mutefocus::keys::{
+    parse_key_str, parse_unfocus_hotkey, vk_to_key_str, UnfocusHotkey, VK_ESCAPE,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, KEYBD_EVENT_FLAGS};
-use windows::Win32::Foundation::{LRESULT, WPARAM, LPARAM, HWND, BOOL};
-use std::sync::Mutex;
-use once_cell::sync::Lazy;
-use crate::config::Config;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, EnumWindows, FindWindowW, GetDesktopWindow, GetForegroundWindow,
+    GetMessageW, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+    SetForegroundWindow, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
+    MSG, MSLLHOOKSTRUCT, SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WS_CHILD, GWL_STYLE,
+};
 use crate::WM_APP_UPDATE;
 
-struct GlobalState {
-    config: Config,
-    callback: Option<Box<dyn Fn() + Send + Sync + 'static>>,
+const MAX_TARGET_PIDS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct HookSnapshot {
+    trigger_is_keyboard: bool,
+    keyboard_vk: u32,
+    mouse_button: MouseButton,
+    active_only: bool,
+    unfocus: UnfocusHotkey,
+}
+
+impl HookSnapshot {
+    const fn default_const() -> Self {
+        Self {
+            trigger_is_keyboard: true,
+            keyboard_vk: 0x77, // F8
+            mouse_button: MouseButton::Middle,
+            active_only: false,
+            unfocus: UnfocusHotkey::DEFAULT,
+        }
+    }
+
+    fn from_config(config: &Config) -> Self {
+        Self {
+            trigger_is_keyboard: config.trigger_type == TriggerType::Keyboard,
+            keyboard_vk: parse_key_str(&config.keyboard_key).unwrap_or(0),
+            mouse_button: config.mouse_button,
+            active_only: config.active_only,
+            unfocus: parse_unfocus_hotkey(&config.unfocus_hotkey),
+        }
+    }
+}
+
+struct HookHandles {
     kb_hook: Option<HHOOK>,
     ms_hook: Option<HHOOK>,
     hook_thread_id: u32,
-    target_pid: Option<u32>,
 }
 
-static STATE: Lazy<Mutex<GlobalState>> = Lazy::new(|| Mutex::new(GlobalState {
-    config: Config::default(),
-    callback: None,
+static HOOK_SNAP: RwLock<HookSnapshot> = RwLock::new(HookSnapshot::default_const());
+static HOOKS: Mutex<HookHandles> = Mutex::new(HookHandles {
     kb_hook: None,
     ms_hook: None,
     hook_thread_id: 0,
-    target_pid: None,
-}));
+});
+static TARGET_PIDS: [AtomicU32; MAX_TARGET_PIDS] = [const { AtomicU32::new(0) }; MAX_TARGET_PIDS];
+static TARGET_PID_LEN: AtomicUsize = AtomicUsize::new(0);
+static KEY_DOWN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+static TRIGGER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
-pub static RECORDING_MODE_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static RECORDING_MODE_FLAG: AtomicBool = AtomicBool::new(false);
 
-pub fn is_target_foreground(target_pid: Option<u32>) -> bool {
+fn snapshot() -> Option<HookSnapshot> {
+    HOOK_SNAP.try_read().ok().map(|guard| *guard)
+}
+
+fn publish_snapshot(config: &Config) {
+    if let Ok(mut guard) = HOOK_SNAP.write() {
+        *guard = HookSnapshot::from_config(config);
+    }
+}
+
+fn is_target_foreground() -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.0 == 0 {
@@ -44,114 +91,107 @@ pub fn is_target_foreground(target_pid: Option<u32>) -> bool {
         if pid == 0 {
             return false;
         }
-        
-        if let Some(val_pid) = target_pid {
-            pid == val_pid
-        } else {
-            false
-        }
+        let len = TARGET_PID_LEN.load(Ordering::Relaxed).min(MAX_TARGET_PIDS);
+        (0..len).any(|i| TARGET_PIDS[i].load(Ordering::Relaxed) == pid)
     }
+}
+
+pub fn update_target_pids(pids: &[u32]) {
+    let len = pids.len().min(MAX_TARGET_PIDS);
+    for i in 0..MAX_TARGET_PIDS {
+        let value = if i < len { pids[i] } else { 0 };
+        TARGET_PIDS[i].store(value, Ordering::Relaxed);
+    }
+    TARGET_PID_LEN.store(len, Ordering::Relaxed);
 }
 
 pub fn update_target_pid(pid: Option<u32>) {
-    let mut state = STATE.lock().unwrap();
-    state.target_pid = pid;
-}
-
-fn parse_key_str(key_str: &str) -> Option<u32> {
-    match key_str.to_lowercase().as_str() {
-        "f1" => Some(0x70),
-        "f2" => Some(0x71),
-        "f3" => Some(0x72),
-        "f4" => Some(0x73),
-        "f5" => Some(0x74),
-        "f6" => Some(0x75),
-        "f7" => Some(0x76),
-        "f8" => Some(0x77),
-        "f9" => Some(0x78),
-        "f10" => Some(0x79),
-        "f11" => Some(0x7A),
-        "f12" => Some(0x7B),
-        "m" => Some(0x4D),
-        _ => {
-            if key_str.len() == 1 {
-                let c = key_str.chars().next().unwrap();
-                if c.is_ascii_alphabetic() {
-                    return Some(c.to_ascii_uppercase() as u32);
-                }
-            }
-            None
-        }
+    match pid {
+        Some(pid) => update_target_pids(&[pid]),
+        None => update_target_pids(&[]),
     }
 }
 
-fn check_trigger_keyboard(vk_code: u32) -> bool {
-    let state = STATE.lock().unwrap();
-    if state.config.trigger_type != "keyboard" {
-        return false;
+fn first_target_pid() -> Option<u32> {
+    if TARGET_PID_LEN.load(Ordering::Relaxed) == 0 {
+        return None;
     }
-    
-    let target_key = parse_key_str(&state.config.keyboard_key).unwrap_or(0);
-    if vk_code != target_key {
-        return false;
+    let pid = TARGET_PIDS[0].load(Ordering::Relaxed);
+    if pid == 0 {
+        None
+    } else {
+        Some(pid)
     }
+}
 
-    if state.config.active_only {
-        is_target_foreground(state.target_pid)
+fn target_pids() -> Vec<u32> {
+    let len = TARGET_PID_LEN.load(Ordering::Relaxed).min(MAX_TARGET_PIDS);
+    (0..len)
+        .map(|i| TARGET_PIDS[i].load(Ordering::Relaxed))
+        .filter(|pid| *pid != 0)
+        .collect()
+}
+
+fn modifier_down(vk: i32) -> bool {
+    unsafe { GetKeyState(vk) < 0 }
+}
+
+fn check_trigger_keyboard(snap: &HookSnapshot, vk_code: u32) -> bool {
+    if !snap.trigger_is_keyboard || snap.keyboard_vk == 0 || vk_code != snap.keyboard_vk {
+        return false;
+    }
+    if snap.active_only {
+        is_target_foreground()
     } else {
         true
     }
 }
 
-fn check_trigger_mouse(wparam: u32, mouse_struct: &MSLLHOOKSTRUCT) -> bool {
-    let state = STATE.lock().unwrap();
-    if state.config.trigger_type != "mouse" {
+fn check_trigger_mouse(snap: &HookSnapshot, wparam: u32, mouse_struct: &MSLLHOOKSTRUCT) -> bool {
+    if snap.trigger_is_keyboard {
         return false;
     }
-
-    let btn = &state.config.mouse_button;
-    match wparam {
-        WM_MBUTTONDOWN => {
-            if btn != "middle" {
-                return false;
-            }
-        }
+    let matched = match wparam {
+        WM_MBUTTONDOWN => snap.mouse_button == MouseButton::Middle,
         WM_XBUTTONDOWN => {
             let xbutton = (mouse_struct.mouseData >> 16) as u16;
-            if xbutton == 1 && btn != "x1" {
-                return false;
-            }
-            if xbutton == 2 && btn != "x2" {
-                return false;
+            match snap.mouse_button {
+                MouseButton::X1 => xbutton == 1,
+                MouseButton::X2 => xbutton == 2,
+                MouseButton::Middle => false,
             }
         }
-        _ => return false,
+        _ => false,
+    };
+    if !matched {
+        return false;
     }
-
-    if state.config.active_only {
-        is_target_foreground(state.target_pid)
+    if snap.active_only {
+        is_target_foreground()
     } else {
         true
     }
 }
 
-fn check_unfocus_hotkey(vk_code: u32) -> bool {
-    let state = STATE.lock().unwrap();
-    if state.config.unfocus_hotkey.to_lowercase() == "ctrl_alt_f" {
-        if vk_code == 0x46 { // 'F'
-            unsafe {
-                let ctrl_down = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) < 0; // VK_CONTROL
-                let alt_down = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x12) < 0;  // VK_MENU
-                return ctrl_down && alt_down;
-            }
-        }
+fn check_unfocus_hotkey(snap: &HookSnapshot, vk_code: u32) -> bool {
+    if vk_code != snap.unfocus.vk {
+        return false;
     }
-    false
+    if snap.unfocus.ctrl && !modifier_down(mutefocus::keys::VK_CONTROL) {
+        return false;
+    }
+    if snap.unfocus.alt && !modifier_down(mutefocus::keys::VK_MENU) {
+        return false;
+    }
+    if snap.unfocus.shift && !modifier_down(mutefocus::keys::VK_SHIFT) {
+        return false;
+    }
+    // 修飾なしの単体キーはアンフォーカスに使わない（parse 側でも弾いている）
+    snap.unfocus.ctrl || snap.unfocus.alt || snap.unfocus.shift
 }
 
 fn trigger_callback() {
-    let state = STATE.lock().unwrap();
-    if let Some(ref cb) = state.callback {
+    if let Some(cb) = TRIGGER.get() {
         cb();
     }
 }
@@ -165,9 +205,9 @@ unsafe extern "system" fn enum_windows_callback(hwnd: HWND, lparam: LPARAM) -> B
     let param = &mut *(lparam.0 as *mut EnumParam);
     let mut pid = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    
+
     if pid == param.pid && IsWindowVisible(hwnd).as_bool() {
-        let title_len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(hwnd);
+        let title_len = GetWindowTextLengthW(hwnd);
         if title_len > 0 {
             let style = GetWindowLongW(hwnd, GWL_STYLE);
             if (style & (WS_CHILD.0 as i32)) == 0 {
@@ -184,106 +224,184 @@ fn find_hwnd_by_pid(pid: u32) -> Option<HWND> {
     unsafe {
         let _ = EnumWindows(
             Some(enum_windows_callback),
-            LPARAM(&mut param as *mut EnumParam as isize)
+            LPARAM(&mut param as *mut EnumParam as isize),
         );
     }
     param.hwnd
 }
 
-// Simulates key events to bypass Windows Foreground Lock Timeout rules
-unsafe fn key_event_alt(down: bool) {
-    let flags = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
-    keybd_event(0x12, 0, flags, 0); // VK_MENU (Alt key)
+unsafe fn send_vk(vk: u16, down: bool) {
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: if down {
+                    KEYBD_EVENT_FLAGS(0)
+                } else {
+                    KEYEVENTF_KEYUP
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let _ = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
 }
 
-pub fn unfocus_game() {
-    unsafe {
-        let taskbar_hwnd = FindWindowW(windows::core::w!("Shell_TrayWnd"), None);
-        if taskbar_hwnd.0 != 0 {
-            key_event_alt(true);
-            let _ = SetForegroundWindow(taskbar_hwnd);
-            key_event_alt(false);
+struct AltPress;
+
+impl AltPress {
+    unsafe fn press() -> Self {
+        send_vk(0x12, true);
+        Self
+    }
+}
+
+impl Drop for AltPress {
+    fn drop(&mut self) {
+        unsafe {
+            send_vk(0x12, false);
         }
     }
 }
 
-pub fn refocus_game() {
-    let target_pid = {
-        let state = STATE.lock().unwrap();
-        state.target_pid
-    };
+fn fallback_unfocus_hwnd() -> HWND {
+    unsafe {
+        let taskbar = FindWindowW(windows::core::w!("Shell_TrayWnd"), None);
+        if taskbar.0 != 0 {
+            return taskbar;
+        }
+        let progman = FindWindowW(windows::core::w!("Progman"), None);
+        if progman.0 != 0 {
+            return progman;
+        }
+        GetDesktopWindow()
+    }
+}
 
-    if let Some(pid) = target_pid {
+pub fn unfocus_game() {
+    unsafe {
+        let _alt = AltPress::press();
+        let _ = SetForegroundWindow(fallback_unfocus_hwnd());
+    }
+}
+
+pub fn refocus_game() {
+    for pid in target_pids() {
         if let Some(game_hwnd) = find_hwnd_by_pid(pid) {
             unsafe {
-                key_event_alt(true);
+                let _alt = AltPress::press();
                 let _ = ShowWindow(game_hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(game_hwnd);
-                key_event_alt(false);
+            }
+            return;
+        }
+    }
+    if let Some(pid) = first_target_pid() {
+        if let Some(game_hwnd) = find_hwnd_by_pid(pid) {
+            unsafe {
+                let _alt = AltPress::press();
+                let _ = ShowWindow(game_hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(game_hwnd);
             }
         }
     }
 }
 
-fn vk_to_key_str(vk: u32) -> Option<String> {
-    match vk {
-        0x70..=0x7B => Some(format!("f{}", vk - 0x6F)),
-        0x41..=0x5A => Some(String::from(char::from_u32(vk)?).to_lowercase()),
-        0x20 => Some("space".to_string()),
-        0x0D => Some("enter".to_string()),
-        _ => None,
-    }
-}
-
-// Shared logic to save newly captured trigger configuration and notify UI
-fn save_trigger_config(trigger_type: &str, value: &str) {
-    RECORDING_MODE_FLAG.store(false, std::sync::atomic::Ordering::Relaxed);
+fn save_trigger_config(trigger_type: TriggerType, value: &str) {
+    RECORDING_MODE_FLAG.store(false, Ordering::Relaxed);
     let mut cfg = crate::SHARED_CONFIG.lock().unwrap();
-    cfg.trigger_type = trigger_type.to_string();
-    if trigger_type == "keyboard" {
-        cfg.keyboard_key = value.to_string();
-    } else {
-        cfg.mouse_button = value.to_string();
+    cfg.trigger_type = trigger_type;
+    match trigger_type {
+        TriggerType::Keyboard => cfg.keyboard_key = value.to_string(),
+        TriggerType::Mouse => {
+            cfg.mouse_button = match value {
+                "x1" => MouseButton::X1,
+                "x2" => MouseButton::X2,
+                _ => MouseButton::Middle,
+            };
+        }
     }
     let _ = cfg.save();
     update_config(cfg.clone());
     if let Some(hwnd) = *crate::MAIN_HWND.lock().unwrap() {
         unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, WM_APP_UPDATE, WPARAM(0), LPARAM(0));
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                WM_APP_UPDATE,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
 }
 
-// Helper to cancel recording mode
 fn cancel_recording() {
-    RECORDING_MODE_FLAG.store(false, std::sync::atomic::Ordering::Relaxed);
+    RECORDING_MODE_FLAG.store(false, Ordering::Relaxed);
     if let Some(hwnd) = *crate::MAIN_HWND.lock().unwrap() {
         unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, WM_APP_UPDATE, WPARAM(0), LPARAM(0));
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                WM_APP_UPDATE,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
+    }
+}
+
+fn mark_key(vk: u32, down: bool) -> bool {
+    let idx = vk as usize;
+    if idx >= KEY_DOWN.len() {
+        return false;
+    }
+    if down {
+        KEY_DOWN[idx].swap(true, Ordering::Relaxed)
+    } else {
+        KEY_DOWN[idx].store(false, Ordering::Relaxed);
+        false
     }
 }
 
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let wparam_val = wparam.0 as u32;
+        let hook_struct = *(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let vk = hook_struct.vkCode;
+
+        if wparam_val == WM_KEYUP || wparam_val == WM_SYSKEYUP {
+            mark_key(vk, false);
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
+
         if wparam_val == WM_KEYDOWN || wparam_val == WM_SYSKEYDOWN {
-            let hook_struct = *(lparam.0 as *const KBDLLHOOKSTRUCT);
-            
-            if RECORDING_MODE_FLAG.load(std::sync::atomic::Ordering::Relaxed) {
-                let vk = hook_struct.vkCode;
-                if vk == 0x1B { // Esc key: Cancel
+            let repeated = mark_key(vk, true);
+
+            if RECORDING_MODE_FLAG.load(Ordering::Relaxed) {
+                if vk == VK_ESCAPE {
                     cancel_recording();
-                } else if let Some(key_str) = vk_to_key_str(vk) {
-                    save_trigger_config("keyboard", &key_str);
+                    return LRESULT(1);
                 }
-                return LRESULT(1);
+                if let Some(key_str) = vk_to_key_str(vk) {
+                    save_trigger_config(TriggerType::Keyboard, &key_str);
+                    return LRESULT(1);
+                }
+                return CallNextHookEx(None, code, wparam, lparam);
             }
 
-            if check_unfocus_hotkey(hook_struct.vkCode) {
-                unfocus_game();
-            } else if check_trigger_keyboard(hook_struct.vkCode) {
-                trigger_callback();
+            if !repeated {
+                if let Some(snap) = snapshot() {
+                    if check_unfocus_hotkey(&snap, vk) {
+                        unfocus_game();
+                        return LRESULT(1);
+                    }
+                    if check_trigger_keyboard(&snap, vk) {
+                        trigger_callback();
+                        return LRESULT(1);
+                    }
+                }
             }
         }
     }
@@ -293,24 +411,32 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
 unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let wparam_val = wparam.0 as u32;
-        
-        if RECORDING_MODE_FLAG.load(std::sync::atomic::Ordering::Relaxed) {
+
+        if RECORDING_MODE_FLAG.load(Ordering::Relaxed) {
             let hook_struct = *(lparam.0 as *const MSLLHOOKSTRUCT);
             if wparam_val == WM_MBUTTONDOWN {
-                save_trigger_config("mouse", "middle");
+                save_trigger_config(TriggerType::Mouse, "middle");
                 return LRESULT(1);
-            } else if wparam_val == WM_XBUTTONDOWN {
+            }
+            if wparam_val == WM_XBUTTONDOWN {
                 let xbutton = (hook_struct.mouseData >> 16) as u16;
-                let btn_str = if xbutton == 1 { "x1" } else { "x2" };
-                save_trigger_config("mouse", btn_str);
+                let btn_str = match xbutton {
+                    1 => "x1",
+                    2 => "x2",
+                    _ => {
+                        return CallNextHookEx(None, code, wparam, lparam);
+                    }
+                };
+                save_trigger_config(TriggerType::Mouse, btn_str);
                 return LRESULT(1);
-            } else if wparam_val == WM_LBUTTONDOWN {
+            }
+            if wparam_val == WM_LBUTTONDOWN {
                 cancel_recording();
             }
-        } else {
-            if wparam_val == WM_MBUTTONDOWN || wparam_val == WM_XBUTTONDOWN {
-                let hook_struct = *(lparam.0 as *const MSLLHOOKSTRUCT);
-                if check_trigger_mouse(wparam_val, &hook_struct) {
+        } else if wparam_val == WM_MBUTTONDOWN || wparam_val == WM_XBUTTONDOWN {
+            let hook_struct = *(lparam.0 as *const MSLLHOOKSTRUCT);
+            if let Some(snap) = snapshot() {
+                if check_trigger_mouse(&snap, wparam_val, &hook_struct) {
                     trigger_callback();
                 }
             }
@@ -319,25 +445,27 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     CallNextHookEx(None, code, wparam, lparam)
 }
 
-pub fn start<F>(config: Config, callback: F) where F: Fn() + Send + Sync + 'static {
-    let mut state = STATE.lock().unwrap();
-    state.config = config;
-    state.callback = Some(Box::new(callback));
-    
+pub fn start<F>(config: Config, callback: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    publish_snapshot(&config);
+    let _ = TRIGGER.set(Box::new(callback));
+
     std::thread::spawn(|| {
         unsafe {
-            let hinstance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
-            
+            let hinstance =
+                windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
+
             let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hinstance, 0).ok();
             let ms_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), hinstance, 0).ok();
-            
-            {
-                let mut state = STATE.lock().unwrap();
-                state.kb_hook = kb_hook;
-                state.ms_hook = ms_hook;
-                state.hook_thread_id = windows::Win32::System::Threading::GetCurrentThreadId();
+
+            if let Ok(mut hooks) = HOOKS.lock() {
+                hooks.kb_hook = kb_hook;
+                hooks.ms_hook = ms_hook;
+                hooks.hook_thread_id = windows::Win32::System::Threading::GetCurrentThreadId();
             }
-            
+
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                 windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
@@ -348,27 +476,26 @@ pub fn start<F>(config: Config, callback: F) where F: Fn() + Send + Sync + 'stat
 }
 
 pub fn update_config(new_config: Config) {
-    let mut state = STATE.lock().unwrap();
-    state.config = new_config;
+    publish_snapshot(&new_config);
 }
 
 pub fn stop() {
-    let mut state = STATE.lock().unwrap();
+    let mut hooks = HOOKS.lock().unwrap();
     unsafe {
-        if let Some(hook) = state.kb_hook.take() {
+        if let Some(hook) = hooks.kb_hook.take() {
             let _ = UnhookWindowsHookEx(hook);
         }
-        if let Some(hook) = state.ms_hook.take() {
+        if let Some(hook) = hooks.ms_hook.take() {
             let _ = UnhookWindowsHookEx(hook);
         }
-        if state.hook_thread_id != 0 {
+        if hooks.hook_thread_id != 0 {
             let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
-                state.hook_thread_id,
+                hooks.hook_thread_id,
                 windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
                 WPARAM(0),
                 LPARAM(0),
             );
-            state.hook_thread_id = 0;
+            hooks.hook_thread_id = 0;
         }
     }
 }
