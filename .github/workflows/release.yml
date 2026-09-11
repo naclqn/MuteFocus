@@ -1,0 +1,57 @@
+﻿name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Download Go dependencies
+        run: go mod download
+
+      - name: Install go-winres
+        run: go install github.com/tc-hib/go-winres@latest
+
+      - name: Generate Windows resources
+        run: go generate ./cmd/mutefocus/...
+
+      - name: Build executable
+        run: go build -ldflags="-H windowsgui -s -w" -o mutefocus.exe ./cmd/mutefocus
+
+      - name: Package release files
+        shell: pwsh
+        run: |
+          Compress-Archive -Path mutefocus.exe, README.md, LICENSE -DestinationPath mutefocus-windows-amd64.zip
+          (Get-FileHash mutefocus.exe -Algorithm SHA256).Hash | Out-File -FilePath mutefocus.exe.sha256 -Encoding ascii
+          (Get-FileHash mutefocus-windows-amd64.zip -Algorithm SHA256).Hash | Out-File -FilePath mutefocus-windows-amd64.zip.sha256 -Encoding ascii
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            mutefocus.exe
+            mutefocus-windows-amd64.zip
+            mutefocus.exe.sha256
+            mutefocus-windows-amd64.zip.sha256
+          name: Release ${{ github.ref_name }} (Pure Go Rebuild)
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

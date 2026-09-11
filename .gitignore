@@ -1,1 +1,8 @@
-/target
+*.exe
+*.exe~
+*~
+*.syso
+config.json
+*.log
+dist/
+*.zip
